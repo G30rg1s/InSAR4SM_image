@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Modified on 2026-12-08: disabled COMPASS browse image generation.
 """Sentinel-1 geocoded CSLCs over the AOI, from single bursts instead of whole SLC scenes.
 
 Chain per burst and date: ASF burst extractor + burst2safe (one-burst SAFE, ~150 MB),

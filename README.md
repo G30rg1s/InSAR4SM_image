@@ -99,3 +99,11 @@ The development of InSAR4SM is supported by [moistX](https://moistx.com/).
 
 ## 6. Contact us
 Feel free to open an issue, comment or pull request. We would like to listen to your thoughts and your recommendations. Any help is very welcome!
+
+## Dockerized distribution
+
+Based on https://github.com/kleok/InSAR4SM by Kleanthis Karamvasis.
+
+Modified on 2026-12-08: Docker containerization, GHCR publishing and disabled COMPASS browse image generation.
+
+Licensed under GNU GPL v3 or later.
