@@ -130,3 +130,16 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+# IntelliJ IDEA
+.idea/
+*.iml
+
+# Backup and diagnostic files
+*.bak
+*.bak_diagnostics
+
+# Credentials
+.netrc
+.cdsapirc
+.env.*
+!.env.example

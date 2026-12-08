@@ -1,0 +1,47 @@
+name: Build and Publish InSAR4SM Image
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME: ghcr.io/g30rg1s/insar4sm_image
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --label org.opencontainers.image.source=https://github.com/G30rg1s/InSAR4SM_image \
+            -t $IMAGE_NAME:latest \
+            -t $IMAGE_NAME:sha-$GITHUB_SHA .
+
+      - name: Verify Python environment
+        run: |
+          docker run --rm $IMAGE_NAME:latest \
+            python -c "import insar4sm, isce3, compass; print('Environment OK')"
+
+      - name: Login to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io \
+            -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Publish Docker image
+        run: |
+          docker push $IMAGE_NAME:latest
+          docker push $IMAGE_NAME:sha-$GITHUB_SHA

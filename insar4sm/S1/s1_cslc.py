@@ -61,6 +61,9 @@ RUNCONFIG_TEMPLATE = '''runconfig:
               y_snap: {dy}
       output:
           chunk_size: [16, 16]
+      quality_assurance:
+          browse_image:
+              enabled: false
 '''
 
 

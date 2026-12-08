@@ -1,0 +1,34 @@
+# Git
+.git/
+.github/
+.gitignore
+
+# IDE
+.idea/
+*.iml
+
+# Python cache
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+
+# Jupyter cache
+**/.ipynb_checkpoints/
+
+# Backup files
+**/*.bak
+**/*.bak_diagnostics
+
+# Credentials
+**/.netrc
+**/.cdsapirc
+**/.env
+**/.env.*
+
+# Local environments
+.venv/
+venv/
+env/
+
+# Logs
+**/*.log
