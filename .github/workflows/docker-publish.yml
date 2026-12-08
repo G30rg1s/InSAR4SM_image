@@ -43,5 +43,5 @@ jobs:
 
       - name: Publish Docker image
         run: |
-          docker push $IMAGE_NAME:latest
-          docker push $IMAGE_NAME:sha-$GITHUB_SHA
+          docker push --platform linux/amd64 $IMAGE_NAME:latest
+          docker push --platform linux/amd64 $IMAGE_NAME:sha-$GITHUB_SHA
