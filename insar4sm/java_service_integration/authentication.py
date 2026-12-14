@@ -14,9 +14,11 @@ _AUTHENTICATION_LOCK = RLock()
 
 
 class AuthenticationError(RuntimeError):
-    def __init__(self, message, provider='UNKNOWN'):
+    def __init__(self, message, provider='UNKNOWN', reason='UNCONFIRMED', status=None):
         super().__init__(message)
         self.provider = provider
+        self.reason = reason
+        self.http_status = status
 
 
 class CredentialsRequiredError(AuthenticationError):
@@ -105,10 +107,52 @@ def http_status(exc):
 
 
 def authentication_failure(exc, provider):
-    if http_status(exc) == 401:
-        return CredentialsRequiredError('Provider rejected credentials', provider)
-    # 403 can mean missing dataset permission or unaccepted terms, not bad credentials.
-    return AuthenticationError('Provider authentication failed', provider)
+    status = http_status(exc)
+    if status == 401:
+        return CredentialsRequiredError('Provider rejected credentials', provider, 'REJECTED', status)
+    if status == 403:
+        reason = 'FORBIDDEN'
+    elif status == 429:
+        reason = 'RATE_LIMITED'
+    elif status is not None and status >= 500:
+        reason = 'PROVIDER_UNAVAILABLE'
+    elif isinstance(exc, (ImportError, AttributeError, TypeError)):
+        reason = 'CLIENT_ERROR'
+    else:
+        import requests
+        if isinstance(exc, requests.exceptions.SSLError):
+            reason = 'TLS_ERROR'
+        elif isinstance(exc, (requests.exceptions.Timeout, TimeoutError)):
+            reason = 'TIMEOUT'
+        elif isinstance(exc, (requests.exceptions.ConnectionError, ConnectionError)):
+            reason = 'CONNECTION_ERROR'
+        else:
+            reason = 'UNCONFIRMED'
+    return AuthenticationError('Provider authentication failed', provider, reason, status)
+
+
+def verify_providers(credentials, require_asf=False):
+    session = AuthenticationSession(credentials)
+    result = {}
+    try:
+        for name, operation in (
+            ('nasa', lambda: session.reauthenticate_nasa(require_asf=require_asf)),
+            ('copernicus', session.reauthenticate_copernicus),
+        ):
+            try:
+                operation()
+                result[name + 'Authenticated'] = True
+                result[name + 'Reason'] = 'VERIFIED'
+            except Exception as exc:
+                failure = exc if isinstance(exc, AuthenticationError) else authentication_failure(exc, name.upper())
+                result[name + 'Authenticated'] = False
+                result[name + 'Reason'] = failure.reason
+                if failure.http_status is not None:
+                    result[name + 'HttpStatus'] = failure.http_status
+        result['asfAuthenticated'] = session.asf_session is not None
+        return result
+    finally:
+        session.close()
 
 
 @dataclass(repr=False)
@@ -134,7 +178,7 @@ class AuthenticationSession:
                     self.nasa_auth.token = None
                 self.nasa_auth = earthaccess.login(strategy='environment', persist=False)
             if not self.nasa_auth.authenticated:
-                raise CredentialsRequiredError('NASA authentication rejected', 'NASA')
+                raise AuthenticationError('NASA authentication not confirmed', 'NASA', 'UNCONFIRMED')
             self.nasa_authenticated = True
             return self.nasa_auth
         except AuthenticationError:

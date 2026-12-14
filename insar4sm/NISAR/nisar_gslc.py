@@ -187,3 +187,210 @@ def build_nisar_stacks(AOI_File:str, time_start:str, time_end:str, out_dir:str, 
         stack_files.append(stack_file)
 
     return stack_files
+
+
+# ============================================================================
+# BEGIN ADDITIONS: NISAR coverage-based batch execution (Java integration)
+# The original functions above remain unchanged. Java owns batch selection,
+# lifetime and cleanup. Only the acquisition function below accesses Earthdata.
+# ============================================================================
+
+
+def acquire_nisar_batch_windows(AOI_File: str, time_start: str, time_end: str,
+                                batch_AOI_File: str, out_dir: str,
+                                margin_m: float, pol: str = 'HH',
+                                min_acquisitions: int = 5,
+                                max_grid_pixels: int = 4_000_000) -> list:
+    """Acquire reusable GSLC windows for a Java-selected batch geometry.
+
+    Search around the seed AOI, but read a wider, explicitly bounded local
+    window from each selected granule. The actual saved pixels, not the
+    remote granule footprint, determine reuse. Returns local NPZ paths.
+    Use a fresh directory per batch; no global or persistent cache is created.
+    """
+    import tempfile
+
+    if margin_m < 0 or min_acquisitions < 1 or max_grid_pixels < 1:
+        raise ValueError('Invalid batch acquisition parameters')
+    if pol not in ('HH', 'HV', 'VH', 'VV'):
+        raise ValueError('Unsupported polarization')
+    seed = gpd.read_file(AOI_File).to_crs(epsg=4326)
+    batch = gpd.read_file(batch_AOI_File).to_crs(epsg=4326)
+    if seed.empty or batch.empty or not batch.geometry.union_all().covers(seed.geometry.union_all()):
+        raise ValueError('Batch geometry must cover the seed AOI')
+    os.makedirs(out_dir, exist_ok=True)
+    paths = []
+    for track, dates in sorted(search_gslc(AOI_File, time_start, time_end).items()):
+        kept_dates, frames = select_complete_dates({d: set(v) for d, v in dates.items()})
+        if len(kept_dates) < min_acquisitions or not frames:
+            continue
+        lattice = read_gslc_window(dates[kept_dates[0]][frames[0]], None, None, None, pol)
+        x, y = aoi_grid(batch_AOI_File, lattice['epsg'], lattice['x0'], lattice['dx'],
+                        lattice['y0'], lattice['dy'], margin_m)
+        if len(x) < 2 or len(y) < 2 or len(x) * len(y) > max_grid_pixels:
+            raise ValueError('Batch grid is empty or exceeds max_grid_pixels')
+        for date in kept_dates:
+            for frame in frames:
+                result = dates[date][frame]
+                native_id = result['meta']['native-id']
+                path = os.path.join(out_dir, native_id + '_' + pol + '.npz')
+                # Never silently reuse a chip with a different spatial grid.
+                if os.path.exists(path):
+                    with np.load(path, allow_pickle=False) as old:
+                        if (str(old['native_id']) != native_id or str(old['polarization']) != pol
+                                or int(old['epsg']) != lattice['epsg']
+                                or not np.array_equal(old['x'], x) or not np.array_equal(old['y'], y)
+                                or old['chip'].shape != (len(y), len(x))):
+                            raise ValueError('Existing batch window is incompatible: ' + native_id)
+                else:
+                    window = read_gslc_window(result, x, y, lattice['epsg'], pol)
+                    fd, tmp = tempfile.mkstemp(suffix='.npz', dir=out_dir)
+                    os.close(fd)
+                    try:
+                        np.savez_compressed(tmp, **window, x=x, y=y, native_id=native_id,
+                                            track=track, frame=frame, date=date, polarization=pol)
+                        os.replace(tmp, path)
+                    finally:
+                        if os.path.exists(tmp):
+                            os.unlink(tmp)
+                paths.append(path)
+    return paths
+
+
+def _local_nisar_indices(axis: np.ndarray, requested: np.ndarray) -> np.ndarray:
+    """Map requested pixel centres to stored indices; -1 means unavailable."""
+    if len(axis) < 2 or not np.all(np.isfinite(axis)):
+        raise ValueError('Invalid local GSLC axis')
+    step = float(axis[1] - axis[0])
+    if step == 0 or not np.allclose(np.diff(axis), step, rtol=0, atol=abs(step)*1e-6):
+        raise ValueError('Invalid local GSLC lattice')
+    positions = (requested - axis[0]) / step
+    indices = np.rint(positions).astype(np.int64)
+    if np.any(np.abs(positions - indices) > 0.01):
+        raise ValueError('Incompatible local GSLC lattice')
+    return np.where((indices >= 0) & (indices < len(axis)), indices, -1)
+
+
+def read_local_gslc_window(chip_file: str, x: np.ndarray, y: np.ndarray,
+                           epsg: int, pol: str = 'HH') -> dict:
+    """Read an AOI window from an acquired batch NPZ. Never accesses the network."""
+    with np.load(chip_file, allow_pickle=False) as data:
+        if int(data['epsg']) != epsg or str(data['polarization']) != pol:
+            raise ValueError('Incompatible local GSLC CRS or polarization')
+        cols = _local_nisar_indices(data['x'], x)
+        rows = _local_nisar_indices(data['y'], y)
+        valid_x, valid_y = cols >= 0, rows >= 0
+        chip = np.full((len(y), len(x)), np.nan + 1j*np.nan, dtype=np.complex64)
+        source = data['chip']
+        if source.shape != (len(data['y']), len(data['x'])):
+            raise ValueError('Invalid local GSLC chip shape')
+        if valid_x.any() and valid_y.any():
+            chip[np.ix_(valid_y, valid_x)] = source[np.ix_(rows[valid_y], cols[valid_x])]
+        out = {k: data[k] for k in ('datetime', 'freq_GHz', 'orbit_time', 'orbit_pos', 'orbit_vel')}
+        out['chip'] = chip
+        return out
+
+
+def _iter_local_nisar_mosaics(AOI_File: str, chip_files: list, time_start: str,
+                              time_end: str, margin_m: float, pol: str,
+                              min_acquisitions: int):
+    """Build candidate track mosaics using the original same-source/date rule."""
+    start, end = pd.to_datetime(time_start, utc=True), pd.to_datetime(time_end, utc=True)
+    if start >= end or margin_m < 0 or min_acquisitions < 1:
+        raise ValueError('Invalid local stack parameters')
+    tracks = {}
+    for path in chip_files:
+        with np.load(path, allow_pickle=False) as data:
+            if str(data['polarization']) != pol:
+                continue
+            stamp = pd.to_datetime(str(data['datetime']), utc=True)
+            if not start <= stamp <= end:
+                continue
+            track, date, frame = (str(data[k]) for k in ('track', 'date', 'frame'))
+            frames = tracks.setdefault(track, {}).setdefault(date, {})
+            if frame in frames and frames[frame] != path:
+                raise ValueError('Duplicate local acquisition/frame')
+            frames[frame] = path
+    for track, dates in sorted(tracks.items()):
+        kept_dates, frames = select_complete_dates({d: set(v) for d, v in dates.items()})
+        if len(kept_dates) < min_acquisitions or not frames:
+            continue
+        with np.load(dates[kept_dates[0]][frames[0]], allow_pickle=False) as first:
+            epsg = int(first['epsg'])
+            x, y = aoi_grid(AOI_File, epsg, float(first['x0']), float(first['dx']),
+                            float(first['y0']), float(first['dy']), margin_m)
+        if len(x) < 2 or len(y) < 2:
+            continue
+        chips = {(date, frame): read_local_gslc_window(dates[date][frame], x, y, epsg, pol)
+                 for date in kept_dates for frame in frames}
+        first = chips[(kept_dates[0], frames[0])]
+        if any(not np.isclose(float(c['freq_GHz']), float(first['freq_GHz']), rtol=1e-8, atol=0)
+               for c in chips.values()):
+            raise ValueError('Incompatible GSLC frequencies')
+        slc, source_index = mosaic_sources([
+            np.stack([chips[(date, frame)]['chip'] for date in kept_dates]) for frame in frames])
+        yield track, x, y, epsg, kept_dates, frames, chips, slc, source_index
+
+
+def assess_local_nisar_coverage(AOI_File: str, chip_files: list, time_start: str,
+                                time_end: str, margin_m: float, pol: str = 'HH',
+                                min_acquisitions: int = 5) -> list:
+    """Return actual valid-pixel coverage per track, without any downloads.
+
+    Conservative criterion: all pixels on the AOI bounding grid including
+    margin must be valid on every selected date, using a consistent frame.
+    This is SAR coverage only, not DEM/ERA5 or dry-acquisition validation.
+    """
+    reports = []
+    for track, x, y, epsg, dates, frames, chips, slc, source in _iter_local_nisar_mosaics(
+            AOI_File, chip_files, time_start, time_end, margin_m, pol, min_acquisitions):
+        valid = int(np.count_nonzero(source >= 0))
+        total = int(source.size)
+        reports.append({'trackId': track, 'epsg': epsg, 'polarization': pol,
+                        'acquisitionDates': [str(chips[(d, frames[0])]['datetime']) for d in dates],
+                        'totalPixelCount': total, 'validPixelCount': valid,
+                        'coveragePercent': 100.0 * valid / total,
+                        'fullyCovered': valid == total})
+    return reports
+
+
+def build_nisar_stacks_from_existing_data(AOI_File: str, time_start: str, time_end: str,
+                                          out_dir: str, dem_file: str, margin_m: float,
+                                          chip_files: list, pol: str = 'HH',
+                                          min_acquisitions: int = 5) -> list:
+    """Build AOI-specific stacks only from explicit local GSLC files and DEM.
+
+    No remote calls, no acquisition fallback, and no deletion of batch data.
+    Incomplete tracks are skipped; an empty list means no fully covered track.
+    Java must validate local DEM/ERA5 coverage and assess dry acquisitions.
+    """
+    import tempfile
+    if not os.path.isfile(dem_file):
+        raise FileNotFoundError('Local DEM is required')
+    os.makedirs(out_dir, exist_ok=True)
+    stack_files = []
+    for track, x, y, epsg, dates, frames, chips, slc, source in _iter_local_nisar_mosaics(
+            AOI_File, chip_files, time_start, time_end, margin_m, pol, min_acquisitions):
+        if not np.all(source >= 0):
+            continue
+        first = chips[(dates[0], frames[0])]
+        hgt = dem_on_grid(dem_file, x, y, epsg)
+        inc = local_incidence_angle(x, y, epsg, hgt, first['orbit_time'], first['orbit_pos'], first['orbit_vel'])
+        if not np.all(np.isfinite(hgt)) or not np.all(np.isfinite(inc)):
+            raise ValueError('Invalid local DEM or incidence angle')
+        path = os.path.join(out_dir, 'NISAR_{}.npz'.format(track))
+        fd, tmp = tempfile.mkstemp(suffix='.npz', dir=out_dir)
+        os.close(fd)
+        try:
+            save_stack(tmp, slc, [pd.Timestamp(str(chips[(d, frames[0])]['datetime'])) for d in dates],
+                       x, y, epsg, inc, hgt, float(first['freq_GHz']), 'NISAR', track)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        stack_files.append(path)
+    return stack_files
+
+# ============================================================================
+# END ADDITIONS: NISAR coverage-based batch execution (Java integration)
+# ============================================================================

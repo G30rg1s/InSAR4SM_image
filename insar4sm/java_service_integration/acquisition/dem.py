@@ -503,3 +503,155 @@ def dem(args, aoi):
         temporary.unlink(
             missing_ok=True
         )
+
+# ============================================================================
+# BEGIN ADDITIONS: NISAR coverage-based batch execution (Java integration)
+# ============================================================================
+
+
+def _dem_batch_path(args):
+    """Resolve the DEM owned by the active batch, never an unrelated AOI."""
+    import re
+
+    batch_id = args.batch_id
+    if not isinstance(batch_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", batch_id):
+        raise ValueError("Invalid batch identifier")
+    return shared_path(ROOT / "dem" / "batches" / batch_id / "dem.tif")
+
+
+def _dem_required_geometry(aoi, margin_m):
+    """Conservative rectangular processing extent plus interpolation support.
+
+    Use a local metric CRS rather than interpreting metres as degrees.
+    The extra 100 m is a conservative GLO-30 interpolation allowance.
+    Exact SAR-grid coverage is checked separately when building stacks.
+    """
+    from shapely.geometry import box
+
+    if type(margin_m) is not int or margin_m < 125:
+        raise ValueError("DEM margin must be at least 125 metres")
+    geometry = read_aoi(aoi)
+    crs = geometry.estimate_utm_crs()
+    metric = geometry.to_crs(crs)
+    west, south, east, north = metric.total_bounds
+    pad = margin_m + 100
+    return gpd.GeoDataFrame(geometry=[box(west - pad, south - pad,
+                                          east + pad, north + pad)],
+                            crs=crs).to_crs("EPSG:4326")
+
+
+def validate_complete_dem(path, geometry):
+    """Require every DEM pixel touching the required extent to be valid.
+
+    The original validator remains unchanged. This stricter check is used
+    only by the new batch commands. It never downloads or repairs data.
+    """
+    from rasterio.features import geometry_mask, geometry_window
+    from rasterio.errors import WindowError
+
+    metadata = validate_dem(path, geometry)
+    with rasterio.open(shared_file(path)) as dataset:
+        shapes = list(geometry.to_crs(dataset.crs).geometry)
+        try:
+            window = geometry_window(dataset, shapes, boundless=True)
+        except WindowError as exc:
+            raise DEMValidationError("DEM does not cover required extent") from exc
+        if (window.col_off < 0 or window.row_off < 0
+                or window.col_off + window.width > dataset.width
+                or window.row_off + window.height > dataset.height):
+            raise DEMValidationError("DEM does not cover required raster window")
+        data = dataset.read(1, window=window, masked=True)
+        required = geometry_mask(shapes, out_shape=data.shape,
+                                 transform=dataset.window_transform(window),
+                                 invert=True, all_touched=True)
+        count = int(required.sum())
+        if count == 0:
+            raise DEMValidationError("No DEM pixels in required extent")
+        valid = (~np.ma.getmaskarray(data)) & np.isfinite(data.data)
+        if not valid[required].all():
+            raise DEMValidationError("DEM has missing elevations in required extent")
+    return {**metadata, "requiredPixelCount": count,
+            "validRequiredPixelCount": count, "fullyCovered": True}
+
+
+def acquire_dem_batch(args, aoi):
+    """Online command: acquire one DEM for the Java-selected batch geometry.
+
+    Reuse an existing valid batch file, otherwise use original get_dem().
+    Java owns the workspace lifetime and supplies a unique batch identifier.
+    """
+    from insar4sm.geocoded_stack import get_dem
+
+    code = validate_aoi_code(args.aoi)
+    seed = _dem_required_geometry(aoi, args.margin_m)
+    batch_aoi = shared_file(args.batch_aoi_file)
+    required = _dem_required_geometry(batch_aoi, args.margin_m)
+    output = _dem_batch_path(args)
+    shared_directory(output.parent, create=True)
+    if output.is_file():
+        try:
+            metadata = validate_complete_dem(output, required)
+            validate_complete_dem(output, seed)
+        except (DEMValidationError, RasterioError):
+            pass
+        else:
+            result = build_result(output, code, metadata, True, False)
+            event("dem", "REUSED", aoiCode=code, batchId=args.batch_id)
+            return {**result, "batchId": args.batch_id, "localOnly": True}
+    temporary = shared_path(output.parent / f"dem-{uuid.uuid4().hex}.tmp.tif")
+    try:
+        event("dem", "RUNNING", aoiCode=code, batchId=args.batch_id,
+              phase="DOWNLOAD_BATCH_DEM")
+        # Allow larger processing margins than the original default when needed.
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory(dir=output.parent) as directory:
+            extent = shared_path(output.parent / directory / "extent.geojson")
+            required.to_file(extent, driver="GeoJSON", index=False)
+            get_dem(str(extent), str(temporary))
+        metadata = validate_complete_dem(temporary, required)
+        validate_complete_dem(temporary, seed)
+        result = build_result(temporary, code, metadata, False, True)
+        temporary.replace(output)
+        result.update(path=str(output), relativePath=output.relative_to(ROOT.resolve()).as_posix(),
+                      batchId=args.batch_id, localOnly=False)
+        return result
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def assess_dem_batch_coverage(args, aoi):
+    """Offline command: report whether the active batch DEM covers an AOI."""
+    code = validate_aoi_code(args.aoi)
+    path = _dem_batch_path(args)
+    required = _dem_required_geometry(aoi, args.margin_m)
+    if not path.is_file():
+        return {"aoiCode": code, "batchId": args.batch_id,
+                "fullyCovered": False, "reason": "DEM_NOT_AVAILABLE"}
+    try:
+        metadata = validate_complete_dem(path, required)
+    except (DEMValidationError, RasterioError):
+        return {"aoiCode": code, "batchId": args.batch_id,
+                "fullyCovered": False, "reason": "DEM_INCOMPLETE_OR_INVALID"}
+    return {"aoiCode": code, "batchId": args.batch_id, "fullyCovered": True,
+            "path": str(path), "bounds": metadata["bounds"]}
+
+
+def dem_from_existing_batch_data(args, aoi):
+    """Offline command: return a validated descriptor of the same batch DEM.
+
+    No copying, network access or download fallback. Java passes the returned
+    path explicitly to SAR preparation and the processing manifest.
+    """
+    code = validate_aoi_code(args.aoi)
+    path = shared_file(_dem_batch_path(args))
+    metadata = validate_complete_dem(path, _dem_required_geometry(aoi, args.margin_m))
+    result = build_result(path, code, metadata, True, False)
+    event("dem", "REUSED", aoiCode=code, batchId=args.batch_id,
+          sizeBytes=result["sizeBytes"])
+    return {**result, "batchId": args.batch_id, "localOnly": True}
+
+
+# ============================================================================
+# END ADDITIONS: NISAR coverage-based batch execution (Java integration)
+# ============================================================================

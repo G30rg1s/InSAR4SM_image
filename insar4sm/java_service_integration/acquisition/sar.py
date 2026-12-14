@@ -673,3 +673,138 @@ def sar(args, aoi):
         "stacks":
             stacks
     }
+
+
+# ============================================================================
+# BEGIN ADDITIONS: NISAR coverage-based batch execution (Java integration)
+# ============================================================================
+
+
+def _nisar_batch_inputs(args, aoi):
+    """Validate common parameters without invoking any acquisition."""
+    from ..configuration import shared_path
+    import re
+
+    code = validate_aoi_code(args.aoi)
+    if validate_sensor(args.sensor) != "NISAR":
+        raise ValueError("Batch execution supports NISAR only")
+    validate_period(args.start, args.end)
+    if type(args.min_acquisitions) is not int or args.min_acquisitions < 1:
+        raise ValueError("Invalid total SAR acquisition minimum")
+    if type(args.margin_m) is not int or args.margin_m < PROCESSING_GRID_SIZE_METERS:
+        raise ValueError("SAR margin must be at least the processing grid size")
+    # Java supplies a unique batch identifier; never reuse an unrelated workspace.
+    batch_id = args.batch_id
+    if not isinstance(batch_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", batch_id):
+        raise ValueError("Invalid batch identifier")
+    batch = shared_path(ROOT / "sar" / "batches" / batch_id)
+    return code, shared_file(aoi), batch, parse_datetime(args.start), parse_datetime(args.end)
+
+
+def _nisar_batch_chip_files(args, batch):
+    """Accept only explicit chip paths owned by the active batch."""
+    directory = shared_directory(batch / "chips")
+    if not isinstance(args.chip_files, (list, tuple)) or not args.chip_files:
+        raise ValueError("Explicit local GSLC chip paths are required")
+    paths = [shared_file(path) for path in args.chip_files]
+    if len(set(paths)) != len(paths):
+        raise ValueError("Duplicate GSLC chip path")
+    if any(not p.is_relative_to(directory) or p.suffix.lower() != ".npz" for p in paths):
+        raise ValueError("GSLC chip outside active batch")
+    return [str(p) for p in paths]
+
+
+def acquire_nisar_batch(args, aoi):
+    """Online operation: acquire wider GSLC windows for the seed AOI."""
+    from insar4sm.NISAR.nisar_gslc import acquire_nisar_batch_windows
+    code, aoi, batch, start, end = _nisar_batch_inputs(args, aoi)
+    geometry = shared_file(args.batch_aoi_file)
+    limit = getattr(args, "max_grid_pixels", 4_000_000)
+    if type(limit) is not int or limit < 1:
+        raise ValueError("Invalid batch pixel limit")
+    output = shared_directory(batch / "chips", create=True)
+    event("sar", "RUNNING", aoiCode=code, satelliteMission="NISAR",
+          phase="ACQUIRE_BATCH_WINDOWS", batchId=args.batch_id)
+    paths = acquire_nisar_batch_windows(
+        str(aoi), args.start, args.end, str(geometry), str(output),
+        args.margin_m, pol="HH", min_acquisitions=args.min_acquisitions,
+        max_grid_pixels=limit)
+    import numpy as np
+    chips = []
+    for path in paths:
+        path = shared_file(path)
+        if not path.is_relative_to(output):
+            raise SARValidationError("GSLC chip outside batch workspace")
+        with np.load(path, allow_pickle=False) as data:
+            x, y = data["x"], data["y"]
+            chips.append({"path": str(path),
+                          "relativePath": path.relative_to(ROOT.resolve()).as_posix(),
+                          "nativeId": str(data["native_id"]),
+                          "trackId": str(data["track"]), "frame": str(data["frame"]),
+                          "acquisitionDate": str(data["datetime"]),
+                          "polarization": str(data["polarization"]),
+                          "epsg": int(data["epsg"]),
+                          "pixelCentreBounds": [float(x.min()), float(y.min()), float(x.max()), float(y.max())],
+                          "sizeBytes": path.stat().st_size, "sha256": calculate_sha256(path)})
+    return {"batchId": args.batch_id, "aoiCode": code, "sensor": "NISAR",
+            "chipFiles": [c["path"] for c in chips], "chips": chips,
+            "requestedStart": start.isoformat(), "requestedEnd": end.isoformat(),
+            "chipCount": len(chips)}
+
+
+def assess_nisar_batch_coverage(args, aoi):
+    """Offline operation: actual SAR coverage, not just bounding-box overlap."""
+    from insar4sm.NISAR.nisar_gslc import assess_local_nisar_coverage
+    code, aoi, batch, _, _ = _nisar_batch_inputs(args, aoi)
+    paths = _nisar_batch_chip_files(args, batch)
+    tracks = assess_local_nisar_coverage(str(aoi), paths, args.start, args.end,
+                                         args.margin_m, pol="HH",
+                                         min_acquisitions=args.min_acquisitions)
+    return {"batchId": args.batch_id, "aoiCode": code, "sensor": "NISAR",
+            "tracks": tracks, "fullyCovered": any(t["fullyCovered"] for t in tracks),
+            "coverageScope": "SAR_ONLY"}
+
+
+def sar_from_existing_nisar_data(args, aoi):
+    """Offline operation: build validated AOI stacks from local chips and DEM.
+
+    No download fallback. ERA5 and dry acquisitions are validated separately.
+    Preserve the existing SAR response contract for Java.
+    """
+    from insar4sm.NISAR.nisar_gslc import build_nisar_stacks_from_existing_data
+    code, aoi, batch, start, end = _nisar_batch_inputs(args, aoi)
+    paths = _nisar_batch_chip_files(args, batch)
+    dem = shared_file(args.dem_file)
+    # Keep stacks under the established per-AOI SAR tree for manifest validation.
+    output = shared_directory(ROOT / "sar" / code / "NISAR" /
+                              f"{args.start}_{args.end}_m{args.margin_m}_n{args.min_acquisitions}_batch_{args.batch_id}",
+                              create=True)
+    event("sar", "RUNNING", aoiCode=code, satelliteMission="NISAR",
+          phase="BUILD_LOCAL_STACKS", batchId=args.batch_id)
+    built = build_nisar_stacks_from_existing_data(
+        str(aoi), args.start, args.end, str(output), str(dem), args.margin_m,
+        paths, pol="HH", min_acquisitions=args.min_acquisitions)
+    stacks = []
+    seen = set()
+    for path in built:
+        path = shared_file(path)
+        if not path.is_relative_to(output):
+            raise SARValidationError("SAR stack outside expected workspace")
+        metadata = validate_stack(path, "NISAR", start, end, args.min_acquisitions)
+        if metadata["trackId"] in seen:
+            raise SARValidationError("Duplicate SAR track")
+        seen.add(metadata["trackId"])
+        stacks.append(metadata)
+    return {"paths": [s["path"] for s in stacks], "stack_count": len(stacks),
+            "aoiCode": code, "satelliteMission": "NISAR", "sensor": "NISAR",
+            "datasetType": "NISAR", "polarization": "HH", "workspace": str(output),
+            "requestedStart": start.isoformat().replace("+00:00", "Z"),
+            "requestedEnd": end.isoformat().replace("+00:00", "Z"),
+            "minimumTotalAcquisitions": args.min_acquisitions, "marginMeters": args.margin_m,
+            "totalSizeBytes": sum(s["sizeBytes"] for s in stacks), "stacks": stacks,
+            "batchId": args.batch_id, "localOnly": True}
+
+
+# ============================================================================
+# END ADDITIONS: NISAR coverage-based batch execution (Java integration)
+# ============================================================================

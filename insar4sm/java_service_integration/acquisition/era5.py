@@ -613,3 +613,190 @@ def era5(args, aoi):
 
         effective_end
     )
+
+# ============================================================================
+# BEGIN ADDITIONS: NISAR coverage-based batch execution (Java integration)
+# ============================================================================
+
+
+def _era5_batch_path(args):
+    """Resolve the temporary meteorological dataset owned by the active batch."""
+    import re
+    from ..configuration import shared_path
+
+    batch_id = args.batch_id
+    if not isinstance(batch_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", batch_id):
+        raise ValueError("Invalid batch identifier")
+    return shared_path(ROOT / "era5" / "batches" / batch_id
+                       / "ERA5" / "merged_ERA5.nc")
+
+
+def _era5_batch_period(args):
+    """Preserve the original precipitation history and ERA5 availability rule."""
+    import pandas as pd
+
+    validate_period(args.start, args.end)
+    start = parse_datetime(args.start) - timedelta(days=PRECIPITATION_HISTORY_DAYS)
+    end = parse_datetime(args.end)
+    # The original ERA5 worker uses a six-day availability allowance.
+    effective = min(pd.Timestamp(end),
+                    (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=6)).floor("D"))
+    if effective <= pd.Timestamp(start):
+        raise ERA5AvailabilityError("Requested period is outside available ERA5 range")
+    return pd.Timestamp(start), pd.Timestamp(end), effective
+
+
+def validate_complete_era5_batch(path, required_start, required_end, aoi):
+    """Validate the required 0.1-degree cells and hours in a larger local file.
+
+    Unlike the original validator, the batch file may extend beyond this AOI.
+    Reject missing cells, hours or values; do not interpolate or download.
+    """
+    import numpy as np
+    import pandas as pd
+    import xarray as xr
+    import geopandas as gpd
+    from insar4sm.ERA5.Download_ERA5_land import get_bbox_cdsapi
+
+    path = shared_file(path)
+    aoi = shared_file(aoi)
+    geometry = gpd.read_file(aoi)
+    if (len(geometry) != 1 or geometry.crs is None
+            or geometry.crs.to_epsg() != 4326
+            or geometry.geometry.is_empty.any() or not geometry.geometry.is_valid.all()):
+        raise ValueError("Expected a single valid EPSG:4326 AOI polygon")
+    north, west, south, east = get_bbox_cdsapi(str(aoi))
+    # Integer tenths avoid floating-point accumulation on the native grid.
+    expected_x = np.arange(round(west * 10), round(east * 10) + 1) / 10
+    expected_y = np.arange(round(south * 10), round(north * 10) + 1) / 10
+    required = pd.date_range(pd.Timestamp(required_start).floor("h"),
+                             pd.Timestamp(required_end).floor("h"), freq="h")
+    if required.empty:
+        raise ERA5ValidationError("Empty required time range")
+
+    with xr.open_dataset(path) as dataset:
+        for axis in ("x", "y", "time"):
+            if axis not in dataset.coords or dataset[axis].dims != (axis,):
+                raise ERA5ValidationError(f"Invalid ERA5 coordinate: {axis}")
+        for variable in REQUIRED_VARIABLES:
+            if variable not in dataset or set(dataset[variable].dims) != {"time", "x", "y"}:
+                raise ERA5ValidationError(f"Missing or invalid ERA5 variable: {variable}")
+        if dataset.tp.attrs.get("units") != "mm/hour":
+            raise ERA5ValidationError("Invalid hourly precipitation units")
+        times = pd.DatetimeIndex(pd.to_datetime(dataset.time.values, utc=True))
+        if times.empty or times.hasnans or times.has_duplicates or not times.is_monotonic_increasing:
+            raise ERA5ValidationError("Invalid ERA5 time axis")
+        positions = times.get_indexer(required)
+        if (positions < 0).any():
+            raise ERA5ValidationError("Incomplete ERA5 hourly coverage")
+
+        def indices(axis, expected):
+            values = np.asarray(dataset[axis].values, dtype=float)
+            if not len(values) or not np.isfinite(values).all():
+                raise ERA5ValidationError("Invalid ERA5 spatial coordinates")
+            diffs = np.diff(values)
+            if not (np.all(diffs > 0) or np.all(diffs < 0)):
+                raise ERA5ValidationError("Non-monotonic ERA5 spatial coordinates")
+            if not np.allclose(abs(diffs), 0.1, atol=1e-5, rtol=0):
+                raise ERA5ValidationError("Unexpected ERA5 grid spacing")
+            result = [int(np.argmin(abs(values - coordinate))) for coordinate in expected]
+            if not np.allclose(values[result], expected, atol=1e-5, rtol=0):
+                raise ERA5ValidationError("Incomplete ERA5 geographic coverage")
+            return result
+
+        xi, yi = indices("x", expected_x), indices("y", expected_y)
+        # Read in bounded time chunks to avoid loading a whole batch into RAM.
+        for variable in REQUIRED_VARIABLES:
+            for offset in range(0, len(positions), 168):
+                selected = dataset[variable].isel(
+                    time=positions[offset:offset + 168], x=xi, y=yi)
+                if not np.isfinite(selected.values).all():
+                    raise ERA5ValidationError(f"Incomplete ERA5 values: {variable}")
+        return {
+            "available_start": iso_utc(times[0]),
+            "available_end": iso_utc(times[-1]),
+            "validatedCoverageStart": iso_utc(required[0]),
+            "validatedCoverageEnd": iso_utc(required[-1]),
+            "availableHourCount": int(len(times)),
+            "requiredHourCount": int(len(required)),
+            "missingHourCount": 0,
+            "hourlyCoverageComplete": True,
+            "fullyCovered": True,
+            "variables": list(REQUIRED_VARIABLES),
+            "precipitationUnit": "mm/hour",
+            "bounds": {"west": float(dataset.x.min()), "east": float(dataset.x.max()),
+                       "south": float(dataset.y.min()), "north": float(dataset.y.max())},
+        }
+
+
+def acquire_era5_batch(args, aoi):
+    """Online command: acquire ERA5 for the Java-selected batch geometry."""
+    from insar4sm.ERA5.ERA5_class import ERA5
+
+    code = validate_aoi_code(args.aoi)
+    start, end, effective = _era5_batch_period(args)
+    batch_aoi = shared_file(args.batch_aoi_file)
+    output = _era5_batch_path(args)
+    directory = shared_directory(output.parent.parent, create=True)
+    # Use the original worker, including precipitation conversion and merging.
+    worker = ERA5({"projectfolder": str(directory),
+                   "time_start": start.strftime(FORMAT),
+                   "time_end": args.end, "AOI_File": str(batch_aoi),
+                   "ERA5_variables": list(ERA5_VARIABLES)})
+    if shared_file(batch_aoi) == output:
+        raise ValueError("Batch geometry must not be the ERA5 output")
+    # Use the worker's actual availability limit, not a guessed download date.
+    import pandas as pd
+    effective = pd.Timestamp(worker.ERA5_last_datetime)
+    effective = effective.tz_localize("UTC") if effective.tzinfo is None else effective.tz_convert("UTC")
+    if effective <= start:
+        raise ERA5AvailabilityError("Requested period is outside available ERA5 range")
+    event("era5", "RUNNING", aoiCode=code, batchId=args.batch_id,
+          phase="ACQUIRE_BATCH_ERA5")
+    worker.get_download_dates()
+    reused = not bool(worker.time_spans)
+    worker.download_ERA5_data()
+    metadata = validate_complete_era5_batch(output, start, effective, batch_aoi)
+    validate_complete_era5_batch(output, start, effective, aoi)
+    result = build_result(output, code, metadata, reused, start, end, effective)
+    return {**result, "batchId": args.batch_id, "localOnly": reused}
+
+
+def assess_era5_batch_coverage(args, aoi):
+    """Offline command: report whether local meteorology covers this AOI."""
+    code = validate_aoi_code(args.aoi)
+    start, end, effective = _era5_batch_period(args)
+    path = _era5_batch_path(args)
+    if not path.is_file():
+        return {"aoiCode": code, "batchId": args.batch_id,
+                "fullyCovered": False, "reason": "ERA5_NOT_AVAILABLE"}
+    try:
+        metadata = validate_complete_era5_batch(path, start, effective, aoi)
+    except (ERA5ValidationError, OSError):
+        return {"aoiCode": code, "batchId": args.batch_id,
+                "fullyCovered": False, "reason": "ERA5_INCOMPLETE_OR_INVALID"}
+    return {**metadata, "aoiCode": code, "batchId": args.batch_id,
+            "path": str(path), "coverage_truncated": effective < end,
+            "effective_end": iso_utc(effective)}
+
+
+def era5_from_existing_batch_data(args, aoi):
+    """Offline command: return the validated shared NetCDF descriptor.
+
+    The original convert_to_df selects the AOI's intersecting cells itself.
+    No copy, download fallback or network access is required here.
+    """
+    code = validate_aoi_code(args.aoi)
+    start, end, effective = _era5_batch_period(args)
+    path = shared_file(_era5_batch_path(args))
+    metadata = validate_complete_era5_batch(path, start, effective, aoi)
+    result = build_result(path, code, metadata, True, start, end, effective)
+    event("era5", "REUSED", aoiCode=code, batchId=args.batch_id,
+          sizeBytes=result["sizeBytes"])
+    return {**result, "batchId": args.batch_id, "localOnly": True}
+
+
+# ============================================================================
+# END ADDITIONS: NISAR coverage-based batch execution (Java integration)
+# ============================================================================

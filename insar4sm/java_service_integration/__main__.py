@@ -7,7 +7,7 @@ import sys
 from .configuration import aoi_file, validate_period, load_manifest
 from .progress import ProgressReporter
 from .authentication import (
-    Credentials, CredentialsRequiredError, AuthenticationError, authenticate,
+    Credentials, CredentialsRequiredError, AuthenticationError, verify_providers,
     execute_authenticated_acquisition,
 )
 
@@ -49,20 +49,10 @@ def create_parser():
 
 def execute_authentication(args):
     credentials = Credentials.from_stream(sys.stdin)
-    session = None
     try:
-        session = authenticate(credentials, require_asf=args.sensor == "S1")
-        return {
-            "nasaAuthenticated": session.nasa_authenticated,
-            "copernicusAuthenticated": session.copernicus_authenticated,
-            "asfAuthenticated": session.asf_session is not None,
-        }
+        return verify_providers(credentials, require_asf=args.sensor == "S1")
     finally:
-        try:
-            if session is not None:
-                session.close()
-        finally:
-            credentials.clear()
+        credentials.clear()
 
 
 def execute_acquisition(args):
@@ -236,6 +226,13 @@ def main(argv=None):
         else:
             raise ValueError("Unsupported operation")
         result = validate_operation_result(result)
+        if operation == "authenticate" and not (
+                result.get("nasaAuthenticated") is True
+                and result.get("copernicusAuthenticated") is True):
+            reporter.fail(error_code="AUTHENTICATION_FAILED", **result)
+            if "REJECTED" in (result.get("nasaReason"), result.get("copernicusReason")):
+                return EXIT_CREDENTIALS_REQUIRED
+            return EXIT_AUTHENTICATION_FAILED
         if operation == "sar":
             stack_count = result.get("stack_count")
             if type(stack_count) is not int or stack_count < 0:
@@ -250,8 +247,9 @@ def main(argv=None):
     except CredentialsRequiredError as exc:
         reporter.credentials_required(provider=exc.provider)
         return EXIT_CREDENTIALS_REQUIRED
-    except AuthenticationError:
-        reporter.fail(error_code="AUTHENTICATION_FAILED", error_type="AuthenticationError")
+    except AuthenticationError as exc:
+        reporter.fail(error_code="AUTHENTICATION_FAILED", error_type="AuthenticationError",
+                      provider=exc.provider, reason=exc.reason, httpStatus=exc.http_status)
         return EXIT_AUTHENTICATION_FAILED
     except NotImplementedError:
         reporter.fail(error_code="NOT_IMPLEMENTED", error_type="NotImplementedError")
@@ -265,5 +263,155 @@ def main(argv=None):
         return EXIT_FAILURE
 
 
+# ============================================================================
+# BEGIN ADDITIONS: NISAR coverage-based batch execution (Java integration)
+# ============================================================================
+
+# Keep the original CLI and its scientific operations available. The additional
+# commands deliberately separate online acquisition from offline preparation.
+BATCH_OPERATIONS = (
+    "nisar-batch-acquire", "nisar-batch-coverage", "nisar-batch-local",
+    "dem-batch-acquire", "dem-batch-coverage", "dem-batch-local",
+    "era5-batch-acquire", "era5-batch-coverage", "era5-batch-local",
+)
+
+
+def create_batch_parser():
+    """Define explicit batch commands without changing the original parser."""
+    parser = argparse.ArgumentParser(
+        prog="insar4sm.java_service_integration",
+        description="NISAR batch acquisition and offline preparation commands",
+    )
+    subparsers = parser.add_subparsers(dest="operation", required=True)
+    for operation in BATCH_OPERATIONS:
+        command = subparsers.add_parser(operation)
+        command.add_argument("--aoi", required=True)
+        command.add_argument("--batch-id", required=True)
+        if operation.startswith(("nisar-", "era5-")):
+            command.add_argument("--start", required=True)
+            command.add_argument("--end", required=True)
+        if operation.startswith(("nisar-", "dem-")):
+            command.add_argument("--margin-m", type=int, required=True)
+        if operation.endswith("-acquire"):
+            command.add_argument("--batch-aoi-file", required=True)
+        if operation.startswith("nisar-"):
+            command.add_argument("--sensor", choices=("NISAR",), default="NISAR")
+            command.add_argument("--min-acquisitions", type=int, required=True,
+                                 help="Minimum total SAR acquisitions, not dry acquisitions")
+            if operation.endswith("-acquire"):
+                command.add_argument("--max-grid-pixels", type=int, default=4_000_000)
+            else:
+                command.add_argument("--chip-files", nargs="+", required=True)
+            if operation.endswith("-local"):
+                command.add_argument("--dem-file", required=True)
+    return parser
+
+
+def execute_batch_operation(args):
+    """Invoke exactly one operation; offline commands never read credentials."""
+    from .acquisition.sar import (
+        acquire_nisar_batch, assess_nisar_batch_coverage,
+        sar_from_existing_nisar_data,
+    )
+    from .acquisition.dem import (
+        acquire_dem_batch, assess_dem_batch_coverage, dem_from_existing_batch_data,
+    )
+    from .acquisition.era5 import (
+        acquire_era5_batch, assess_era5_batch_coverage,
+        era5_from_existing_batch_data,
+    )
+
+    aoi = aoi_file(args.aoi)
+    operations = {
+        "nisar-batch-acquire": (acquire_nisar_batch, "NASA"),
+        "nisar-batch-coverage": (assess_nisar_batch_coverage, None),
+        "nisar-batch-local": (sar_from_existing_nisar_data, None),
+        "dem-batch-acquire": (acquire_dem_batch, None),
+        "dem-batch-coverage": (assess_dem_batch_coverage, None),
+        "dem-batch-local": (dem_from_existing_batch_data, None),
+        "era5-batch-acquire": (acquire_era5_batch, "COPERNICUS"),
+        "era5-batch-coverage": (assess_era5_batch_coverage, None),
+        "era5-batch-local": (era5_from_existing_batch_data, None),
+    }
+    function, provider = operations[args.operation]
+    if provider is None:
+        return function(args, aoi)
+    credentials = Credentials.from_stream(sys.stdin)
+    try:
+        return execute_authenticated_acquisition(
+            credentials, provider, lambda: function(args, aoi)
+        )
+    finally:
+        credentials.clear()
+
+
+def execute_batch_cli(args):
+    """Return structured terminal events and the established CLI exit codes."""
+    reporter = ProgressReporter(
+        stage=args.operation, aoi_code=args.aoi, satellite_mission="NISAR",
+    )
+    reporter.context["batchId"] = args.batch_id
+    try:
+        reporter.start()
+        reporter.update()
+        result = validate_operation_result(execute_batch_operation(args))
+        if args.operation == "nisar-batch-acquire":
+            count = result.get("chipCount")
+            if type(count) is not int or count < 0:
+                raise RuntimeError("Invalid GSLC chip count")
+            if count == 0:
+                reporter._finish("NO_DATA", **result)
+                return EXIT_NO_DATA
+        if args.operation == "nisar-batch-local":
+            count = result.get("stack_count")
+            if type(count) is not int or count < 0:
+                raise RuntimeError("Invalid SAR stack count")
+            if count == 0:
+                reporter._finish("NO_DATA", **result)
+                return EXIT_NO_DATA
+        # A negative coverage assessment is a successful query, not a failed
+        # execution. Java must inspect fullyCovered before scheduling an AOI.
+        if args.operation.endswith("-coverage"):
+            if type(result.get("fullyCovered")) is not bool:
+                raise RuntimeError("Invalid coverage assessment")
+        reporter.complete(**result)
+        return EXIT_SUCCESS
+    except CredentialsRequiredError as exc:
+        reporter.credentials_required(provider=exc.provider)
+        return EXIT_CREDENTIALS_REQUIRED
+    except AuthenticationError as exc:
+        reporter.fail(error_code="AUTHENTICATION_FAILED", error_type="AuthenticationError",
+                      provider=exc.provider, reason=exc.reason, httpStatus=exc.http_status)
+        return EXIT_AUTHENTICATION_FAILED
+    except NotImplementedError:
+        reporter.fail(error_code="NOT_IMPLEMENTED", error_type="NotImplementedError")
+        return EXIT_NOT_IMPLEMENTED
+    except KeyboardInterrupt:
+        reporter.cancel()
+        return EXIT_CANCELLED
+    except Exception as exc:
+        # Do not expose provider URLs, raw errors or credential values.
+        reporter.fail(error_code="OPERATION_FAILED", error_type=type(exc).__name__)
+        return EXIT_FAILURE
+
+
+def main_with_batch_operations(argv=None):
+    """Dispatch new commands; preserve all existing CLI operations."""
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] in BATCH_OPERATIONS:
+        return execute_batch_cli(create_batch_parser().parse_args(arguments))
+    if arguments in (["-h"], ["--help"]):
+        create_parser().print_help()
+        print("\nAdditional NISAR batch commands:\n")
+        create_batch_parser().print_help()
+        return EXIT_SUCCESS
+    return main(arguments)
+
+
+# ============================================================================
+# END ADDITIONS: NISAR coverage-based batch execution (Java integration)
+# ============================================================================
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main_with_batch_operations())
