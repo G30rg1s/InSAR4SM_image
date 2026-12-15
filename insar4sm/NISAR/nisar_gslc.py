@@ -196,6 +196,46 @@ def build_nisar_stacks(AOI_File:str, time_start:str, time_end:str, out_dir:str, 
 # ============================================================================
 
 
+def _bounded_batch_grid(x, y, seed_x, seed_y, max_grid_pixels):
+    """Shrink the requested native lattice around the seed, never resample it."""
+    if min(len(x), len(y), len(seed_x), len(seed_y)) < 2:
+        raise ValueError('Empty or degenerate NISAR grid')
+    if len(seed_x) * len(seed_y) > max_grid_pixels:
+        raise ValueError('Seed AOI grid alone exceeds max_grid_pixels')
+
+    def seed_span(axis, seed_axis):
+        indices = _local_nisar_indices(axis, seed_axis)
+        if np.any(indices < 0) or not np.all(np.diff(indices) == 1):
+            raise ValueError('Batch lattice does not contain the seed grid')
+        return int(indices[0]), int(indices[-1]) + 1
+
+    x0, x1 = seed_span(x, seed_x)
+    y0, y1 = seed_span(y, seed_y)
+    if len(x) * len(y) <= max_grid_pixels:
+        return x, y
+
+    # Retain as much of the requested expansion as possible at a common
+    # fraction on all four sides. The seed and its margin are always retained.
+    scale = 1_000_000
+
+    def bounds(fraction):
+        return (x0 - x0 * fraction // scale,
+                x1 + (len(x) - x1) * fraction // scale,
+                y0 - y0 * fraction // scale,
+                y1 + (len(y) - y1) * fraction // scale)
+
+    low, high = 0, scale
+    while low < high:
+        mid = (low + high + 1) // 2
+        a, b, c, d = bounds(mid)
+        if (b - a) * (d - c) <= max_grid_pixels:
+            low = mid
+        else:
+            high = mid - 1
+    a, b, c, d = bounds(low)
+    return x[a:b], y[c:d]
+
+
 def acquire_nisar_batch_windows(AOI_File: str, time_start: str, time_end: str,
                                 batch_AOI_File: str, out_dir: str,
                                 margin_m: float, pol: str = 'HH',
@@ -227,8 +267,26 @@ def acquire_nisar_batch_windows(AOI_File: str, time_start: str, time_end: str,
         lattice = read_gslc_window(dates[kept_dates[0]][frames[0]], None, None, None, pol)
         x, y = aoi_grid(batch_AOI_File, lattice['epsg'], lattice['x0'], lattice['dx'],
                         lattice['y0'], lattice['dy'], margin_m)
-        if len(x) < 2 or len(y) < 2 or len(x) * len(y) > max_grid_pixels:
-            raise ValueError('Batch grid is empty or exceeds max_grid_pixels')
+        from insar4sm.java_service_integration.progress import event
+
+        seed_x, seed_y = aoi_grid(AOI_File, lattice['epsg'], lattice['x0'],
+                                  lattice['dx'], lattice['y0'], lattice['dy'], margin_m)
+        requested_pixels = len(x) * len(y)
+        event('sar', 'RUNNING', phase='BATCH_GRID_REQUESTED',
+              columnCount=len(x), rowCount=len(y),
+              requestedPixelCount=requested_pixels,
+              seedPixelCount=len(seed_x) * len(seed_y),
+              maximumPixelCount=max_grid_pixels)
+        x, y = _bounded_batch_grid(x, y, seed_x, seed_y, max_grid_pixels)
+        event('sar', 'RUNNING',
+              phase=('BATCH_GRID_REDUCED' if len(x) * len(y) < requested_pixels
+                     else 'BATCH_GRID_ACCEPTED'),
+              columnCount=len(x), rowCount=len(y),
+              totalPixelCount=len(x) * len(y),
+              requestedPixelCount=requested_pixels,
+              maximumPixelCount=max_grid_pixels)
+        event('sar', 'RUNNING', phase='BATCH_TRACK_READY',
+              acquisitionCount=len(kept_dates), frameCount=len(frames))
         for date in kept_dates:
             for frame in frames:
                 result = dates[date][frame]
@@ -254,6 +312,8 @@ def acquire_nisar_batch_windows(AOI_File: str, time_start: str, time_end: str,
                         if os.path.exists(tmp):
                             os.unlink(tmp)
                 paths.append(path)
+                event('sar', 'RUNNING', phase='BATCH_WINDOW_READY',
+                      chipCount=len(paths), totalPixelCount=len(x) * len(y))
     return paths
 
 
@@ -394,3 +454,4 @@ def build_nisar_stacks_from_existing_data(AOI_File: str, time_start: str, time_e
 # ============================================================================
 # END ADDITIONS: NISAR coverage-based batch execution (Java integration)
 # ============================================================================
+
