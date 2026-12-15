@@ -6,6 +6,7 @@ import sys
 
 from .configuration import aoi_file, validate_period, load_manifest
 from .progress import ProgressReporter
+from .execution_logging import run_logged, log_exception, set_context
 from .authentication import (
     Credentials, CredentialsRequiredError, AuthenticationError, verify_providers,
     execute_authenticated_acquisition,
@@ -201,6 +202,7 @@ def validate_operation_result(result):
 
 def main(argv=None):
     args = create_parser().parse_args(argv)
+    set_context(args)
     operation = args.operation
     sensor = getattr(args, "sensor", None)
     satellite_mission = {"S1": "SENTINEL_1", "NISAR": "NISAR"}.get(sensor)
@@ -258,6 +260,7 @@ def main(argv=None):
         reporter.cancel()
         return EXIT_CANCELLED
     except Exception as exc:
+        log_exception(exc)
         # Never include raw provider errors or credential values.
         reporter.fail(error_code="OPERATION_FAILED", error_type=type(exc).__name__)
         return EXIT_FAILURE
@@ -347,6 +350,7 @@ def execute_batch_operation(args):
 
 def execute_batch_cli(args):
     """Return structured terminal events and the established CLI exit codes."""
+    set_context(args)
     reporter = ProgressReporter(
         stage=args.operation, aoi_code=args.aoi, satellite_mission="NISAR",
     )
@@ -390,6 +394,7 @@ def execute_batch_cli(args):
         reporter.cancel()
         return EXIT_CANCELLED
     except Exception as exc:
+        log_exception(exc)
         # Do not expose provider URLs, raw errors or credential values.
         reporter.fail(error_code="OPERATION_FAILED", error_type=type(exc).__name__)
         return EXIT_FAILURE
@@ -414,4 +419,4 @@ def main_with_batch_operations(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main_with_batch_operations())
+    sys.exit(run_logged(main_with_batch_operations))
