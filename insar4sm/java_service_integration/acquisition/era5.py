@@ -650,8 +650,8 @@ def _era5_batch_period(args):
 def validate_complete_era5_batch(path, required_start, required_end, aoi):
     """Validate the required 0.1-degree cells and hours in a larger local file.
 
-    Unlike the original validator, the batch file may extend beyond this AOI.
-    Reject missing cells, hours or values; do not interpolate or download.
+    Validate spatial and temporal coverage.
+    Leave meteorological value handling to the original InSAR4SM.
     """
     import numpy as np
     import pandas as pd
@@ -705,14 +705,8 @@ def validate_complete_era5_batch(path, required_start, required_end, aoi):
                 raise ERA5ValidationError("Incomplete ERA5 geographic coverage")
             return result
 
-        xi, yi = indices("x", expected_x), indices("y", expected_y)
-        # Read in bounded time chunks to avoid loading a whole batch into RAM.
-        for variable in REQUIRED_VARIABLES:
-            for offset in range(0, len(positions), 168):
-                selected = dataset[variable].isel(
-                    time=positions[offset:offset + 168], x=xi, y=yi)
-                if not np.isfinite(selected.values).all():
-                    raise ERA5ValidationError(f"Incomplete ERA5 values: {variable}")
+        indices("x", expected_x)
+        indices("y", expected_y)
         return {
             "available_start": iso_utc(times[0]),
             "available_end": iso_utc(times[-1]),

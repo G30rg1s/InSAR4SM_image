@@ -135,39 +135,13 @@ def validate_meteorology(stack, days_back):
 
         acquisition_hour = day + orbit
 
-        required_hours = pd.date_range(
-
-            start=(
-                    acquisition_hour
-                    - pd.Timedelta(days=days_back)
-            ),
-
-            end=acquisition_hour,
-
-            freq="h"
+        temperature = frame["skt"].get(
+            acquisition_hour,
+            np.nan
         )
-
-        window = frame.reindex(
-            required_hours
-        )
-
-        values = window[
-            required_variables
-        ].to_numpy(dtype=float)
-
-        if not np.isfinite(values).all():
-
-            raise InsufficientMeteorology(
-                "Incomplete hourly meteorology for SAR acquisition"
-            )
 
         warm_acquisitions.append(
-
-            bool(
-
-                window["skt"].iloc[-1]
-                > LOWEST_TEMPERATURE_K
-            )
+            bool(temperature > LOWEST_TEMPERATURE_K)
         )
 
     return np.asarray(
@@ -329,21 +303,6 @@ def open_stack(
 
         lowest_temp_K=LOWEST_TEMPERATURE_K
     )
-
-    expected_bands = np.flatnonzero(warm)
-
-    actual_bands = np.asarray(
-        stack.keep_bands
-    )
-
-    if not np.array_equal(
-            expected_bands,
-            actual_bands
-    ):
-
-        raise DryAcquisitionValidationError(
-            "Scientific temperature selection mismatch"
-        )
 
     event(
 

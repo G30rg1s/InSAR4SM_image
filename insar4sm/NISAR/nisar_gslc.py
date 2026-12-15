@@ -389,20 +389,30 @@ def _iter_local_nisar_mosaics(AOI_File: str, chip_files: list, time_start: str,
             raise ValueError('Incompatible GSLC frequencies')
         slc, source_index = mosaic_sources([
             np.stack([chips[(date, frame)]['chip'] for date in kept_dates]) for frame in frames])
-        yield track, x, y, epsg, kept_dates, frames, chips, slc, source_index
+        # Coverage of stored windows is independent of scientific NoData values.
+        stored_coverage = np.zeros((len(y), len(x)), dtype=bool)
+        for frame in frames:
+            frame_coverage = np.ones_like(stored_coverage)
+            for date in kept_dates:
+                with np.load(dates[date][frame], allow_pickle=False) as data:
+                    cols = _local_nisar_indices(data['x'], x) >= 0
+                    rows = _local_nisar_indices(data['y'], y) >= 0
+                    frame_coverage &= rows[:, None] & cols[None, :]
+            stored_coverage |= frame_coverage
+        yield track, x, y, epsg, kept_dates, frames, chips, slc, source_index, stored_coverage
 
 
 def assess_local_nisar_coverage(AOI_File: str, chip_files: list, time_start: str,
                                 time_end: str, margin_m: float, pol: str = 'HH',
                                 min_acquisitions: int = 5) -> list:
-    """Return actual valid-pixel coverage per track, without any downloads.
+    """Report stored-window coverage and valid-pixel statistics separately.
 
-    Conservative criterion: all pixels on the AOI bounding grid including
-    margin must be valid on every selected date, using a consistent frame.
+    All requested grid positions must be stored for every selected date
+    using a consistent frame. Scientific NoData does not determine reuse.
     This is SAR coverage only, not DEM/ERA5 or dry-acquisition validation.
     """
     reports = []
-    for track, x, y, epsg, dates, frames, chips, slc, source in _iter_local_nisar_mosaics(
+    for track, x, y, epsg, dates, frames, chips, slc, source, stored_coverage in _iter_local_nisar_mosaics(
             AOI_File, chip_files, time_start, time_end, margin_m, pol, min_acquisitions):
         valid = int(np.count_nonzero(source >= 0))
         total = int(source.size)
@@ -410,7 +420,8 @@ def assess_local_nisar_coverage(AOI_File: str, chip_files: list, time_start: str
                         'acquisitionDates': [str(chips[(d, frames[0])]['datetime']) for d in dates],
                         'totalPixelCount': total, 'validPixelCount': valid,
                         'coveragePercent': 100.0 * valid / total,
-                        'fullyCovered': valid == total})
+                        'storedPixelCount': int(np.count_nonzero(stored_coverage)),
+                        'fullyCovered': bool(stored_coverage.all())})
     return reports
 
 
@@ -421,7 +432,7 @@ def build_nisar_stacks_from_existing_data(AOI_File: str, time_start: str, time_e
     """Build AOI-specific stacks only from explicit local GSLC files and DEM.
 
     No remote calls, no acquisition fallback, and no deletion of batch data.
-    Incomplete tracks are skipped; an empty list means no fully covered track.
+    Tracks with incomplete stored-window coverage are skipped.
     Java must validate local DEM/ERA5 coverage and assess dry acquisitions.
     """
     import tempfile
@@ -429,15 +440,13 @@ def build_nisar_stacks_from_existing_data(AOI_File: str, time_start: str, time_e
         raise FileNotFoundError('Local DEM is required')
     os.makedirs(out_dir, exist_ok=True)
     stack_files = []
-    for track, x, y, epsg, dates, frames, chips, slc, source in _iter_local_nisar_mosaics(
+    for track, x, y, epsg, dates, frames, chips, slc, source, stored_coverage in _iter_local_nisar_mosaics(
             AOI_File, chip_files, time_start, time_end, margin_m, pol, min_acquisitions):
-        if not np.all(source >= 0):
+        if not stored_coverage.all():
             continue
         first = chips[(dates[0], frames[0])]
         hgt = dem_on_grid(dem_file, x, y, epsg)
         inc = local_incidence_angle(x, y, epsg, hgt, first['orbit_time'], first['orbit_pos'], first['orbit_vel'])
-        if not np.all(np.isfinite(hgt)) or not np.all(np.isfinite(inc)):
-            raise ValueError('Invalid local DEM or incidence angle')
         path = os.path.join(out_dir, 'NISAR_{}.npz'.format(track))
         fd, tmp = tempfile.mkstemp(suffix='.npz', dir=out_dir)
         os.close(fd)
@@ -454,4 +463,5 @@ def build_nisar_stacks_from_existing_data(AOI_File: str, time_start: str, time_e
 # ============================================================================
 # END ADDITIONS: NISAR coverage-based batch execution (Java integration)
 # ============================================================================
+
 

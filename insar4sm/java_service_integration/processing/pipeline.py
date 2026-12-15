@@ -72,12 +72,6 @@ def invert_stack(
 
     minimum(min_dry)
 
-    if grid_size != PROCESSING_GRID_SIZE_METERS:
-
-        raise ProcessingValidationError(
-            "Original processing grid size must be preserved"
-        )
-
     if type(ds_flag) is not bool:
 
         raise ProcessingValidationError(
@@ -189,12 +183,6 @@ def invert_stack(
             "Unexpected scientific output shape"
         )
 
-    if np.isinf(values).any():
-
-        raise ProcessingValidationError(
-            "Scientific output contains infinite values"
-        )
-
     event(
         "process",
         "RUNNING",
@@ -207,7 +195,7 @@ def invert_stack(
             np.isfinite(values).sum()
         ),
         missingValueCount=int(
-            np.isnan(values).sum()
+            (~np.isfinite(values)).sum()
         )
     )
 

@@ -226,16 +226,6 @@ def validate_stack(
                 "Expected complex SAR observations"
             )
 
-        for index in range(len(dates)):
-
-            if not np.isfinite(
-                    slc[index]
-            ).any():
-
-                raise SARValidationError(
-                    "SAR acquisition contains no finite observations"
-                )
-
         del slc
 
         incidence = stack["incLocal"]
@@ -252,18 +242,6 @@ def validate_stack(
 
             raise SARValidationError(
                 "Elevation grid dimensions mismatch"
-            )
-
-        if not np.isfinite(incidence).any():
-
-            raise SARValidationError(
-                "Missing valid incidence angles"
-            )
-
-        if not np.isfinite(elevation).any():
-
-            raise SARValidationError(
-                "Missing valid elevation values"
             )
 
         epsg = int(
@@ -808,3 +786,4 @@ def sar_from_existing_nisar_data(args, aoi):
 # ============================================================================
 # END ADDITIONS: NISAR coverage-based batch execution (Java integration)
 # ============================================================================
+

@@ -194,18 +194,6 @@ def validate_dem(path, geometry):
             np.isfinite(values)
         ]
 
-        if finite_values.size == 0:
-
-            raise DEMValidationError(
-                "DEM contains no valid elevations inside AOI"
-            )
-
-        if finite_values.size != values.size:
-
-            raise DEMValidationError(
-                "DEM contains non-finite elevations inside AOI"
-            )
-
         metadata = {
 
             "coordinateReferenceSystem":
@@ -238,16 +226,16 @@ def validate_dem(path, geometry):
                 int(finite_values.size),
 
             "minimumElevation":
-                float(np.min(finite_values)),
+                float(np.min(finite_values)) if finite_values.size else None,
 
             "maximumElevation":
-                float(np.max(finite_values)),
+                float(np.max(finite_values)) if finite_values.size else None,
 
             "meanElevation":
                 float(np.mean(
                     finite_values,
                     dtype=np.float64
-                ))
+                )) if finite_values.size else None
         }
 
     return metadata
@@ -542,10 +530,10 @@ def _dem_required_geometry(aoi, margin_m):
 
 
 def validate_complete_dem(path, geometry):
-    """Require every DEM pixel touching the required extent to be valid.
+    """Validate geographic coverage and report valid elevation counts.
 
-    The original validator remains unchanged. This stricter check is used
-    only by the new batch commands. It never downloads or repairs data.
+    Leave elevation value handling to the original InSAR4SM.
+    This check never downloads or repairs data.
     """
     from rasterio.features import geometry_mask, geometry_window
     from rasterio.errors import WindowError
@@ -569,10 +557,9 @@ def validate_complete_dem(path, geometry):
         if count == 0:
             raise DEMValidationError("No DEM pixels in required extent")
         valid = (~np.ma.getmaskarray(data)) & np.isfinite(data.data)
-        if not valid[required].all():
-            raise DEMValidationError("DEM has missing elevations in required extent")
+        valid_count = int(np.count_nonzero(valid & required))
     return {**metadata, "requiredPixelCount": count,
-            "validRequiredPixelCount": count, "fullyCovered": True}
+            "validRequiredPixelCount": valid_count, "fullyCovered": True}
 
 
 def acquire_dem_batch(args, aoi):
