@@ -31,8 +31,14 @@ class ProcessingValidationError(ValueError):
     """Invalid scientific processing input or output."""
 
 
-class InsufficientDryAcquisitionsError(
+class InsufficientScientificDataError(
     ProcessingValidationError
+):
+    """The selected track has no usable scientific observations."""
+
+
+class InsufficientDryAcquisitionsError(
+    InsufficientScientificDataError
 ):
     """Insufficient dry acquisitions for scientific processing."""
 
@@ -131,13 +137,13 @@ def invert_stack(
 
     if point_count <= 0:
 
-        raise ProcessingValidationError(
+        raise InsufficientScientificDataError(
             "Scientific grid contains no processing points"
         )
 
     if acquisition_count <= 0:
 
-        raise ProcessingValidationError(
+        raise InsufficientScientificDataError(
             "No eligible acquisitions for inversion"
         )
 
@@ -181,6 +187,15 @@ def invert_stack(
 
         raise ProcessingValidationError(
             "Unexpected scientific output shape"
+        )
+
+    # Do not report a successful track if no daily mean can be produced.
+    # No extra scientific threshold is introduced: finite observations
+    # are already exactly what the original export uses for statistics.
+    if not np.isfinite(values).any():
+
+        raise InsufficientScientificDataError(
+            "No finite soil moisture observations"
         )
 
     event(
@@ -395,10 +410,19 @@ def process_manifest(manifest):
 
     tracks = manifest.get("tracks")
 
-    if not isinstance(tracks, list) or not tracks:
+    if (
+            manifest.get("satelliteMission") != "NISAR"
+            or manifest.get("sensor") != "NISAR"
+    ):
 
         raise ProcessingValidationError(
-            "No tracks available for scientific processing"
+            "Only NISAR is supported by this integration"
+        )
+
+    if not isinstance(tracks, list) or len(tracks) != 1:
+
+        raise ProcessingValidationError(
+            "Exactly one selected track is required for scientific processing"
         )
 
     algorithm_version = manifest.get(

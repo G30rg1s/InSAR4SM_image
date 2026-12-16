@@ -319,6 +319,13 @@ def validate_era5_dataset(
     return metadata
 
 
+def hourly_coverage_truncated(requested_end, effective_end):
+    """Report only missing required hourly observations, not sub-hour rounding."""
+    import pandas as pd
+
+    return pd.Timestamp(effective_end).floor("h") < pd.Timestamp(requested_end).floor("h")
+
+
 def build_result(
         path,
         aoi_code,
@@ -385,7 +392,7 @@ def build_result(
             iso_utc(effective_end),
 
         "coverage_truncated":
-            effective_end < requested_end,
+            hourly_coverage_truncated(requested_end, effective_end),
 
         "precipitationHistoryDays":
             PRECIPITATION_HISTORY_DAYS,
@@ -637,14 +644,18 @@ def _era5_batch_period(args):
     import pandas as pd
 
     validate_period(args.start, args.end)
-    start = parse_datetime(args.start) - timedelta(days=PRECIPITATION_HISTORY_DAYS)
-    end = parse_datetime(args.end)
-    # The original ERA5 worker uses a six-day availability allowance.
-    effective = min(pd.Timestamp(end),
+    start = (pd.Timestamp(parse_datetime(args.start))
+             - pd.Timedelta(days=PRECIPITATION_HISTORY_DAYS)).floor("h")
+    end = pd.Timestamp(parse_datetime(args.end))
+    # Java already limits end to the last required NISAR acquisition day.
+    # ERA5 offers hourly samples, so a day ending at 23:59:59 requires
+    # coverage through 23:00, not an additional download after 23:00.
+    # Preserve the original six-day availability allowance.
+    effective = min(end.floor("h"),
                     (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=6)).floor("D"))
-    if effective <= pd.Timestamp(start):
+    if effective <= start:
         raise ERA5AvailabilityError("Requested period is outside available ERA5 range")
-    return pd.Timestamp(start), pd.Timestamp(end), effective
+    return start, end, effective
 
 
 def validate_complete_era5_batch(path, required_start, required_end, aoi):
@@ -726,6 +737,7 @@ def validate_complete_era5_batch(path, required_start, required_end, aoi):
 
 def acquire_era5_batch(args, aoi):
     """Online command: acquire ERA5 for the Java-selected batch geometry."""
+    import pandas as pd
     from insar4sm.ERA5.ERA5_class import ERA5
 
     code = validate_aoi_code(args.aoi)
@@ -733,28 +745,56 @@ def acquire_era5_batch(args, aoi):
     batch_aoi = shared_file(args.batch_aoi_file)
     output = _era5_batch_path(args)
     directory = shared_directory(output.parent.parent, create=True)
-    # Use the original worker, including precipitation conversion and merging.
+    if batch_aoi == output:
+        raise ValueError("Batch geometry must not be the ERA5 output")
+
+    # Use the original worker and its availability rule. Normalize only
+    # the integration's requested hourly boundary, not scientific values.
     worker = ERA5({"projectfolder": str(directory),
                    "time_start": start.strftime(FORMAT),
-                   "time_end": args.end, "AOI_File": str(batch_aoi),
+                   "time_end": end.floor("h").strftime(FORMAT),
+                   "AOI_File": str(batch_aoi),
                    "ERA5_variables": list(ERA5_VARIABLES)})
-    if shared_file(batch_aoi) == output:
-        raise ValueError("Batch geometry must not be the ERA5 output")
-    # Use the worker's actual availability limit, not a guessed download date.
-    import pandas as pd
     effective = pd.Timestamp(worker.ERA5_last_datetime)
     effective = effective.tz_localize("UTC") if effective.tzinfo is None else effective.tz_convert("UTC")
     if effective <= start:
         raise ERA5AvailabilityError("Requested period is outside available ERA5 range")
+
     event("era5", "RUNNING", aoiCode=code, batchId=args.batch_id,
           phase="ACQUIRE_BATCH_ERA5")
-    worker.get_download_dates()
-    reused = not bool(worker.time_spans)
+
+    # Validate the entire required interval, not merely the cached file's
+    # first and last time coordinate. An intact cache needs no download.
+    if output.is_file():
+        try:
+            metadata = validate_complete_era5_batch(output, start, effective, batch_aoi)
+        except (ValueError, OSError):
+            metadata = None
+        if metadata is not None:
+            validate_complete_era5_batch(output, start, effective, aoi)
+            result = build_result(output, code, metadata, True, start, end, effective)
+            event("era5", "REUSED", aoiCode=code, batchId=args.batch_id,
+                  sizeBytes=result["sizeBytes"])
+            return {**result, "batchId": args.batch_id, "localOnly": True}
+
+    # Let the original worker extend compatible cached time spans.
+    # If the existing merged file is unreadable, or has internal missing
+    # hours despite covering both endpoints, rebuild it atomically through
+    # the same scientific worker instead of repeatedly accepting it.
+    try:
+        worker.get_download_dates()
+    except (OSError, ValueError, KeyError):
+        worker.merged_is_valid = False
+        worker.time_spans = [(worker.request_start_datetime, worker.ERA5_last_datetime)]
+    if not worker.time_spans:
+        worker.merged_is_valid = False
+        worker.time_spans = [(worker.request_start_datetime, worker.ERA5_last_datetime)]
+
     worker.download_ERA5_data()
     metadata = validate_complete_era5_batch(output, start, effective, batch_aoi)
     validate_complete_era5_batch(output, start, effective, aoi)
-    result = build_result(output, code, metadata, reused, start, end, effective)
-    return {**result, "batchId": args.batch_id, "localOnly": reused}
+    result = build_result(output, code, metadata, False, start, end, effective)
+    return {**result, "batchId": args.batch_id, "localOnly": False}
 
 
 def assess_era5_batch_coverage(args, aoi):
@@ -771,7 +811,7 @@ def assess_era5_batch_coverage(args, aoi):
         return {"aoiCode": code, "batchId": args.batch_id,
                 "fullyCovered": False, "reason": "ERA5_INCOMPLETE_OR_INVALID"}
     return {**metadata, "aoiCode": code, "batchId": args.batch_id,
-            "path": str(path), "coverage_truncated": effective < end,
+            "path": str(path), "coverage_truncated": hourly_coverage_truncated(end, effective),
             "effective_end": iso_utc(effective)}
 
 

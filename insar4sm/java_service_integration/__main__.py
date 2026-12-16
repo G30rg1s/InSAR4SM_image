@@ -6,6 +6,9 @@ import sys
 
 from .configuration import aoi_file, validate_period, load_manifest
 from .progress import ProgressReporter
+from .processing.pipeline import (
+    InsufficientScientificDataError, InsufficientDryAcquisitionsError,
+)
 from .execution_logging import run_logged, log_exception, set_context
 from .authentication import (
     Credentials, CredentialsRequiredError, AuthenticationError, verify_providers,
@@ -34,7 +37,7 @@ def create_parser():
         command.add_argument("--start", required=True)
         command.add_argument("--end", required=True)
         if operation == "sar":
-            command.add_argument("--sensor", choices=("S1", "NISAR"), required=True)
+            command.add_argument("--sensor", choices=("NISAR",), required=True)
             command.add_argument("--margin-m", type=int, required=True)
             command.add_argument(
                 "--min-acquisitions", type=int, required=True,
@@ -44,14 +47,14 @@ def create_parser():
         command = subparsers.add_parser(operation)
         command.add_argument("--manifest", required=True)
     command = subparsers.add_parser("authenticate")
-    command.add_argument("--sensor", choices=("S1", "NISAR"), default=None)
+    command.add_argument("--sensor", choices=("NISAR",), default="NISAR")
     return parser
 
 
 def execute_authentication(args):
     credentials = Credentials.from_stream(sys.stdin)
     try:
-        return verify_providers(credentials, require_asf=args.sensor == "S1")
+        return verify_providers(credentials, require_asf=False)
     finally:
         credentials.clear()
 
@@ -205,7 +208,7 @@ def main(argv=None):
     set_context(args)
     operation = args.operation
     sensor = getattr(args, "sensor", None)
-    satellite_mission = {"S1": "SENTINEL_1", "NISAR": "NISAR"}.get(sensor)
+    satellite_mission = "NISAR" if sensor == "NISAR" else None
     reporter = ProgressReporter(
         stage=operation, aoi_code=getattr(args, "aoi", None),
         satellite_mission=satellite_mission,
@@ -246,6 +249,14 @@ def main(argv=None):
         # not successful inversion. Java reads requiresHistoricalExtension.
         reporter.complete(**result)
         return EXIT_SUCCESS
+    except InsufficientScientificDataError as exc:
+        # A genuine lack of usable scientific data is not an infrastructure
+        # failure. Java can try the next eligible track before any commit.
+        reason = ("INSUFFICIENT_DRY_ACQUISITIONS"
+                  if isinstance(exc, InsufficientDryAcquisitionsError)
+                  else "NO_USABLE_SCIENTIFIC_OBSERVATIONS")
+        reporter.insufficient_data(reason_code=reason)
+        return EXIT_NO_DATA
     except CredentialsRequiredError as exc:
         reporter.credentials_required(provider=exc.provider)
         return EXIT_CREDENTIALS_REQUIRED
