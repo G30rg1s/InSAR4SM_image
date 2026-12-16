@@ -659,7 +659,7 @@ def assess_tracks(track_assessments, min_dry):
             all_tracks_meet_minimum,
 
         "requiresHistoricalExtension":
-            not all_tracks_meet_minimum,
+            not bool(eligible_tracks),
 
         "historicalAvailabilityExhausted":
             False,

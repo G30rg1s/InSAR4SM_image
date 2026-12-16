@@ -27,11 +27,11 @@ SATELLITE_MISSIONS = {
 
 # Dry acquisition requirements
 
-MIN_DRY_ACQUISITIONS = 3
+MIN_DRY_ACQUISITIONS = 2
 
 MAX_MIN_DRY_ACQUISITIONS = 5
 
-DEFAULT_MIN_DRY_ACQUISITIONS = 3
+DEFAULT_MIN_DRY_ACQUISITIONS = 2
 
 
 # Existing scientific configuration
@@ -143,7 +143,7 @@ def minimum(value):
     ):
 
         raise ValueError(
-            "Minimum dry acquisitions must be 3–5"
+            "Minimum dry acquisitions must be 2–5"
         )
 
     return value
