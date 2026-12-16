@@ -442,7 +442,7 @@ def validate_track(track, configuration):
         )
 
 
-def validate_manifest_paths(manifest, configuration):
+def validate_manifest_paths(manifest, configuration, request_path):
 
     expected_aoi = aoi_file(
         configuration.aoi_code
@@ -505,15 +505,35 @@ def validate_manifest_paths(manifest, configuration):
             "Invalid results directory"
         )
 
-    expected_manifest = shared_path(
+    # Java stores batch attempts under processing/batches/<batchId>.
+    # Validate the request workspace and require its result manifest beside it.
+    request_path = shared_file(request_path)
+    processing_root = shared_path(ROOT / "processing")
+    if not request_path.is_relative_to(processing_root):
+        raise ValueError("Invalid processing request path")
 
-        ROOT
-        / "processing"
-        / configuration.aoi_code
-        / configuration.sensor
-        / execution_id
-        / attempt_id
-        / "processing-result.json"
+    parts = request_path.relative_to(processing_root).parts
+    suffix = (
+        configuration.aoi_code,
+        configuration.sensor,
+        execution_id,
+        attempt_id,
+        "processing-request.json",
+    )
+    if parts != suffix:
+        if (
+            len(parts) != len(suffix) + 2
+            or parts[0] != "batches"
+            or not re.fullmatch(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                parts[1],
+            )
+            or parts[2:] != suffix
+        ):
+            raise ValueError("Invalid processing request path")
+
+    expected_manifest = shared_path(
+        request_path.parent / "processing-result.json"
     )
 
     actual_manifest = shared_path(
@@ -620,7 +640,8 @@ def load_manifest(path):
 
     validate_manifest_paths(
         manifest,
-        configuration
+        configuration,
+        path
     )
 
     return manifest
