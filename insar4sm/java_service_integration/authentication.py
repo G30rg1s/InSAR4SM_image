@@ -2,6 +2,8 @@
 import json
 import logging
 import os
+import socket
+import ssl
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -10,6 +12,11 @@ from threading import RLock
 CDS_API_URL = 'https://cds.climate.copernicus.eu/api'
 MAX_REAUTHENTICATION_ATTEMPTS = 3
 RETRY_DELAY_SECONDS = 5
+# Keep these reasons aligned with the Java scientific pipeline.
+_NETWORK_RETRY_REASONS = frozenset({
+    'CONNECTION_ERROR', 'TIMEOUT', 'RATE_LIMITED', 'PROVIDER_UNAVAILABLE',
+})
+_AUTHENTICATION_RETRY_REASONS = _NETWORK_RETRY_REASONS | {'UNCONFIRMED'}
 _AUTHENTICATION_LOCK = RLock()
 
 
@@ -93,25 +100,35 @@ def quiet_authentication():
         logging.disable(previous)
 
 
-def http_status(exc):
+def exception_chain(exc):
     seen = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
-        response = getattr(exc, 'response', None)
+        yield exc
+        exc = exc.__cause__ or exc.__context__
+
+
+def http_status(exc):
+    for cause in exception_chain(exc):
+        response = getattr(cause, 'response', None)
         for value in (getattr(response, 'status_code', None),
-                      getattr(exc, 'status_code', None), getattr(exc, 'status', None)):
+                      getattr(cause, 'status_code', None), getattr(cause, 'status', None),
+                      getattr(cause, 'http_status', None)):
             if isinstance(value, int) and 100 <= value <= 599:
                 return value
-        exc = exc.__cause__ or exc.__context__
     return None
 
 
 def authentication_failure(exc, provider):
+    if isinstance(exc, AuthenticationError):
+        return exc
     status = http_status(exc)
     if status == 401:
         return CredentialsRequiredError('Provider rejected credentials', provider, 'REJECTED', status)
     if status == 403:
         reason = 'FORBIDDEN'
+    elif status == 408:
+        reason = 'TIMEOUT'
     elif status == 429:
         reason = 'RATE_LIMITED'
     elif status is not None and status >= 500:
@@ -120,11 +137,15 @@ def authentication_failure(exc, provider):
         reason = 'CLIENT_ERROR'
     else:
         import requests
-        if isinstance(exc, requests.exceptions.SSLError):
+        causes = tuple(exception_chain(exc))
+        if any(isinstance(cause, (requests.exceptions.SSLError, ssl.SSLError))
+               for cause in causes):
             reason = 'TLS_ERROR'
-        elif isinstance(exc, (requests.exceptions.Timeout, TimeoutError)):
+        elif any(isinstance(cause, (requests.exceptions.Timeout, TimeoutError))
+                 for cause in causes):
             reason = 'TIMEOUT'
-        elif isinstance(exc, (requests.exceptions.ConnectionError, ConnectionError)):
+        elif any(isinstance(cause, (requests.exceptions.ConnectionError, ConnectionError, socket.gaierror))
+                 for cause in causes):
             reason = 'CONNECTION_ERROR'
         else:
             reason = 'UNCONFIRMED'
@@ -313,30 +334,65 @@ def authenticate(credentials, require_asf=False):
 
 
 def execute_authenticated_acquisition(credentials, provider, operation):
-    """One provider per acquisition, bounded retry for visible HTTP 401/network errors."""
+    """One shared budget of three provider attempts per Java acquisition call.
+
+    Initial verification retains its existing separate retry policy. Here each
+    attempt authenticates once, then performs the acquisition with that session.
+    Java can retry a failed invocation with the same job-owned credentials.
+    """
     session = AuthenticationSession(credentials)
     try:
+        if provider == 'NASA':
+            login = session.authenticate_nasa
+        elif provider == 'COPERNICUS':
+            login = session.authenticate_copernicus
+        else:
+            raise ValueError('Unknown provider')
+
         for attempt in range(MAX_REAUTHENTICATION_ATTEMPTS):
-            if provider == 'NASA':
-                session.reauthenticate_nasa()
-            elif provider == 'COPERNICUS':
-                session.reauthenticate_copernicus()
-            else:
-                raise ValueError('Unknown provider')
+            try:
+                # Do not call reauthenticate_* here: that would nest another
+                # three-attempt loop inside this shared three-attempt budget.
+                login()
+            except CredentialsRequiredError:
+                # A rejected fresh login or missing credentials needs user action.
+                raise
+            except AuthenticationError as exc:
+                if exc.reason not in _AUTHENTICATION_RETRY_REASONS:
+                    raise
+                if attempt + 1 == MAX_REAUTHENTICATION_ATTEMPTS:
+                    raise
+                time.sleep(RETRY_DELAY_SECONDS)
+                continue
+
             try:
                 with session.acquisition_environment(provider):
                     return operation()
-            except Exception as exc:
-                status = http_status(exc)
-                import requests
-                retryable = status in (401, 408, 429, 500, 502, 503, 504) or isinstance(
-                    exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout, TimeoutError))
-                if not retryable:
+            except CredentialsRequiredError:
+                raise
+            except AuthenticationError as exc:
+                if exc.reason not in _AUTHENTICATION_RETRY_REASONS:
                     raise
-                if attempt + 1 == MAX_REAUTHENTICATION_ATTEMPTS:
-                    if status == 401:
-                        raise CredentialsRequiredError('Provider authorization rejected', provider) from None
-                    raise AuthenticationError('Provider acquisition retry exhausted', provider) from None
-                time.sleep(RETRY_DELAY_SECONDS)
+                failure = exc
+            except Exception as exc:
+                failure = authentication_failure(exc, provider)
+                if isinstance(failure, CredentialsRequiredError):
+                    # HTTP 401 after successful login can mean an expired access
+                    # token. It is not proof that the original credentials are bad.
+                    # Preserve HTTP status and allow reauthentication.
+                    failure = AuthenticationError(
+                        'Provider acquisition authorization not confirmed',
+                        provider, 'UNCONFIRMED', failure.http_status)
+                elif failure.reason not in _NETWORK_RETRY_REASONS:
+                    # Do not turn file, geometry, scientific or other unrelated
+                    # acquisition errors into authentication failures.
+                    raise
+
+            if attempt + 1 == MAX_REAUTHENTICATION_ATTEMPTS:
+                # Keep the actual reason and HTTP status for the Java retry logic.
+                raise failure from None
+            time.sleep(RETRY_DELAY_SECONDS)
     finally:
+        # Only the Python invocation's private copy is cleared. The management
+        # service owns the credentials for the complete job.
         session.close()
